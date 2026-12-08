@@ -23,6 +23,11 @@ import FileServer from './pages/FileServer';
 import PublicFileDownload from './pages/PublicFileDownload';
 import FolderExplorer from './pages/FolderExplorer';
 import Billing from './pages/Billing';
+import Education from './pages/Education';
+import EducationCourse from './pages/EducationCourse';
+import EducationManage from './pages/EducationManage';
+import EducationFiles from './pages/EducationFiles';
+import EducationLog from './pages/EducationLog';
 
 import './App.css';
 
@@ -107,6 +112,11 @@ function AppContent() {
             path="/billing"
             element={<ProtectedRoute element={<Billing />} requiredRole="admin" />}
           />
+          <Route path="/education" element={<ProtectedRoute element={<Education />} />} />
+          <Route path="/education/courses/:id" element={<ProtectedRoute element={<EducationCourse />} />} />
+          <Route path="/education/manage" element={<ProtectedRoute element={<EducationManage />} requiredRole="admin" />} />
+          <Route path="/education/manage/files" element={<ProtectedRoute element={<EducationFiles />} requiredRole="admin" />} />
+          <Route path="/education/manage/log" element={<ProtectedRoute element={<EducationLog />} requiredRole="admin" />} />
         </Routes>
         {!isPublicFileDownload && <Footer />}
     </>

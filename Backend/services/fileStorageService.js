@@ -113,6 +113,7 @@ const buildContentDisposition = (fileName, dispositionType = 'attachment') => {
 
 const buildDownloadDisposition = (fileName) => buildContentDisposition(fileName, 'attachment');
 const SHARE_ARCHIVE_UPLOAD_PART_SIZE_BYTES = 16 * 1024 * 1024;
+const MAX_RANGE_READ_BYTES = 1024 * 1024;
 
 const createS3Client = (config) => new S3Client({
   region: config.region,
@@ -148,6 +149,7 @@ const createFileStorageService = ({ config, client = createS3Client(config), sig
     key,
     fileName,
     disposition = 'attachment',
+    contentType,
     expiresIn = config.downloadUrlTtlSeconds,
   } = {}, keyValidator = managedKey) => {
     const managedS3Key = keyValidator(key);
@@ -162,10 +164,63 @@ const createFileStorageService = ({ config, client = createS3Client(config), sig
       Bucket: config.bucketName,
       Key: managedS3Key,
       ResponseContentDisposition: buildContentDisposition(fileName, disposition),
+      ...(contentType ? { ResponseContentType: normalizeContentType(contentType) } : {}),
     }), expiresIn);
   };
 
   return {
+    // Every object below the managed prefix, without a delimiter. Any failed
+    // page rejects the whole call, so callers never act on a partial listing.
+    async listAllObjects() {
+      const objects = [];
+      let continuationToken;
+      do {
+        const result = await send(new ListObjectsV2Command({
+          Bucket: config.bucketName,
+          Prefix: config.prefix,
+          MaxKeys: 1_000,
+          ...(continuationToken ? { ContinuationToken: continuationToken } : {}),
+        }));
+        (result.Contents || []).forEach((object) => {
+          if (object.Key?.startsWith(config.prefix)) {
+            objects.push({ key: object.Key, size: Number(object.Size) || 0, eTag: object.ETag || '' });
+          }
+        });
+        continuationToken = result.IsTruncated ? result.NextContinuationToken : null;
+      } while (continuationToken);
+      return objects;
+    },
+
+    // Reads an inclusive byte range into memory. Only for small pieces.
+    async readFileRange({ key, start = 0, end } = {}) {
+      const managedS3Key = managedKey(key);
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start
+        || end - start >= MAX_RANGE_READ_BYTES) {
+        throw new FileStorageValidationError('File byte range is invalid.');
+      }
+      const result = await send(new GetObjectCommand({
+        Bucket: config.bucketName,
+        Key: managedS3Key,
+        Range: `bytes=${start}-${end}`,
+      }));
+      try {
+        return Buffer.from(await result.Body.transformToByteArray());
+      } catch (error) {
+        throw mapS3Error(error);
+      }
+    },
+
+    async putTextFile({ key, text, contentType } = {}) {
+      const managedS3Key = managedKey(key);
+      const result = await send(new PutObjectCommand({
+        Bucket: config.bucketName,
+        Key: managedS3Key,
+        Body: Buffer.from(String(text), 'utf8'),
+        ContentType: normalizeContentType(contentType),
+      }));
+      return { key: managedS3Key, eTag: result.ETag || null };
+    },
+
     async listFolder({ folder = '', continuationToken, maxKeys = 100 } = {}) {
       const normalizedFolder = normalizeFolderPath(folder);
       const boundedMaxKeys = Number(maxKeys);

@@ -5,8 +5,10 @@ require('dotenv').config();
 const { getLicensePasswordCrypto } = require('./security/licensePasswordCrypto');
 const { getBackendBindHost } = require('./config/backendNetworkConfig');
 const { getFileServerConfig } = require('./config/fileServerConfig');
+const { createEducationConfig, getBucketOrigin } = require('./config/educationConfig');
 const { createFileStorageService } = require('./services/fileStorageService');
 const { createFolderShareArchiveService } = require('./services/folderShareArchiveService');
+const { createEducationSyncService } = require('./services/educationSyncService');
 const { createProjectDirectoryStore } = require('./services/projectDirectoryStore');
 const { createProjectDirectoryHealth } = require('./services/projectDirectoryHealth');
 const { createProjectDirectoryRoutes } = require('./routes/projectDirectoryRoutes');
@@ -27,6 +29,7 @@ const awsCostRoutes = require('./routes/awsCostRoutes'); // Admin-only AWS Cost 
 const openAiCostRoutes = require('./routes/openAiCostRoutes'); // Admin-only OpenAI Costs routes
 const mongoDbAtlasCostRoutes = require('./routes/mongoDbAtlasCostRoutes'); // Admin-only Atlas billing routes
 const { createFileRoutes } = require('./routes/fileRoutes'); // Private S3 file-manager routes
+const { createEducationRoutes } = require('./routes/educationRoutes'); // Courses, books and viewing progress
 const { createPublicDownloadRoutes } = require('./routes/publicDownloadRoutes'); // Anonymous share downloads
 const cors = require('cors');
 const helmet = require('helmet');
@@ -45,6 +48,10 @@ const folderShareArchiveService = createFolderShareArchiveService({
   config: fileServerConfig,
   storage: fileStorage,
 });
+const educationConfig = createEducationConfig(fileServerConfig);
+const educationStorage = createFileStorageService({ config: educationConfig });
+const educationSyncService = createEducationSyncService({ config: educationConfig, storage: educationStorage });
+const bucketOrigin = getBucketOrigin(fileServerConfig);
 const projectDirectoryStore = createProjectDirectoryStore();
 const projectDirectoryHealth = createProjectDirectoryHealth({ store: projectDirectoryStore });
 
@@ -151,6 +158,13 @@ const fileManagerLimiter = rateLimit({
   legacyHeaders: false,
 });
 
+const educationLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: isDevelopmentMode ? 1000 : 300,
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
 const publicDownloadLimiter = rateLimit({
   windowMs: 60 * 1000,
   max: isDevelopmentMode ? 500 : 60,
@@ -163,6 +177,8 @@ const cspDirectives = {
   baseUri: ["'self'"],
   fontSrc: ["'self'", 'data:', 'https:'],
   imgSrc: ["'self'", 'data:', 'blob:', 'https:'],
+  // Course videos stream directly from the private bucket through signed links.
+  mediaSrc: ["'self'", bucketOrigin],
   objectSrc: ["'none'"],
   scriptSrc: [
     "'self'",
@@ -179,6 +195,7 @@ const cspDirectives = {
     'https://securetoken.googleapis.com',
     'https://firebaseinstallations.googleapis.com',
     'https://www.gstatic.com',
+    bucketOrigin, // Uploads and the book reader
     ...additionalConnectSources,
   ],
   frameSrc: [
@@ -245,6 +262,17 @@ app.use('/download', publicDownloadLimiter, createPublicDownloadRoutes({
   config: fileServerConfig,
   storage: fileStorage,
   archiveService: folderShareArchiveService,
+}));
+app.use('/api/education/files', fileManagerLimiter, createFileRoutes({
+  config: educationConfig,
+  storage: educationStorage,
+  authorizeMiddleware: authorizeRole('admin'),
+  allowSharing: false,
+}));
+app.use('/api/education', educationLimiter, createEducationRoutes({
+  config: educationConfig,
+  storage: educationStorage,
+  syncService: educationSyncService,
 }));
 app.use('/api/models3d', modelRoutes); 
 app.use('/api/projects', projectRoutes); 

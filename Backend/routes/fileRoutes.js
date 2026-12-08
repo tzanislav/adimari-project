@@ -33,6 +33,9 @@ const NON_RETRYABLE_FOLDER_ARCHIVE_CODES = new Set([
   'FOLDER_SHARE_SNAPSHOT_INVALID',
 ]);
 
+// An upload requests new part links at least this often while it is alive.
+const ABANDONED_OPERATION_MS = 60 * 60 * 1000;
+
 const currentActorUid = (user) => user?.uid || user?.user_id || user?.email || null;
 
 const normalizeUserUploadFileName = (value) => {
@@ -98,6 +101,7 @@ const createFileRoutes = (dependencies = {}) => {
   const archiveService = dependencies.archiveService || { enqueue: () => false };
   const authenticateMiddleware = dependencies.authenticateMiddleware || authenticate;
   const authorizeMiddleware = dependencies.authorizeMiddleware || authorizeRole(['admin', 'moderator']);
+  const allowSharing = dependencies.allowSharing !== false;
   const router = express.Router();
   const shareableKey = (key) => assertS3KeyWithinPrefixes(
     key,
@@ -194,13 +198,31 @@ const createFileRoutes = (dependencies = {}) => {
     }
   };
 
-  const rejectPendingDestinationOperation = async (destinationKey) => {
+  // A closed tab or lost connection leaves its operation pending. Without this
+  // the same path could never be uploaded again.
+  const clearAbandonedOperation = async (operation, actorUid) => {
+    const isUpload = UPLOAD_OPERATION_TYPES.includes(operation.type);
+    const isStale = Date.now() - new Date(operation.updatedAt).getTime() > ABANDONED_OPERATION_MS;
+    if (!isStale && !(isUpload && operation.actorUid === actorUid)) return false;
+
+    if (isUpload && operation.context?.uploadId) {
+      try {
+        await storage.abortMultipartUpload({ key: operation.destinationKey, uploadId: operation.context.uploadId });
+      } catch {
+        // Already completed or removed; the S3 lifecycle rule cleans up leftovers.
+      }
+    }
+    await markOperation(operation, 'aborted');
+    return true;
+  };
+
+  const rejectPendingDestinationOperation = async (destinationKey, actorUid) => {
     const pendingOperation = await FileOperationModel.findOne({
       destinationKey,
       status: 'pending',
       type: { $in: ['upload', 'replace', 'move'] },
     });
-    if (pendingOperation) {
+    if (pendingOperation && !(await clearAbandonedOperation(pendingOperation, actorUid))) {
       const error = new FileStorageError({
         code: 'FILE_OPERATION_IN_PROGRESS',
         message: 'Another file operation is already in progress for this destination.',
@@ -211,6 +233,11 @@ const createFileRoutes = (dependencies = {}) => {
   };
 
   router.use(authenticateMiddleware, authorizeMiddleware);
+  if (!allowSharing) {
+    router.use(['/shares', '/folder-shares'], (req, res) => (
+      res.status(404).json({ code: 'FILE_SHARING_DISABLED', error: 'These files cannot be shared.' })
+    ));
+  }
 
   router.get('/', async (req, res) => {
     try {
@@ -522,7 +549,7 @@ const createFileRoutes = (dependencies = {}) => {
         fileSize: size,
         preferredPartSize: config.multipartPartSizeBytes,
       });
-      await rejectPendingDestinationOperation(key);
+      await rejectPendingDestinationOperation(key, actorUid);
 
       const existingObject = await findExistingObject(key);
       if (existingObject && conflictStrategy !== 'replace') {
@@ -608,6 +635,8 @@ const createFileRoutes = (dependencies = {}) => {
         uploadId: operation.context.uploadId,
         partNumbers: req.body?.partNumbers,
       });
+      // Shows that the upload is still alive; see clearAbandonedOperation.
+      await FileOperationModel.updateOne({ _id: operation._id }, { $set: { updatedAt: new Date() } });
       res.json(result);
     } catch (error) {
       sendError(res, error);
@@ -701,7 +730,7 @@ const createFileRoutes = (dependencies = {}) => {
       if (!CONFLICT_STRATEGIES.has(conflictStrategy)) {
         throw new FileStorageValidationError('Conflict strategy must be cancel or replace.');
       }
-      await rejectPendingDestinationOperation(destinationKey);
+      await rejectPendingDestinationOperation(destinationKey, actorUid);
       const existingObject = await findExistingObject(destinationKey);
       if (existingObject && conflictStrategy !== 'replace') {
         return res.status(409).json({

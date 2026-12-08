@@ -12,6 +12,9 @@ dist
 dist-ssr
 *.local
 
+# Copied from pdfjs-dist by scripts/copyPdfjsAssets.js
+public/pdfjs
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json

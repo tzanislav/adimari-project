@@ -7,9 +7,12 @@ import { sortFileExplorerEntries } from '../utils/fileExplorerSorting';
 import '../CSS/FileServer.css';
 
 const serverUrl = import.meta.env.VITE_SERVER_URL || '';
-const apiBase = `${serverUrl}/api/files`;
-const UPLOAD_URL_BATCH_SIZE = 20;
 const UPLOAD_CONCURRENCY = 3;
+// Part links expire, so only request as many as start uploading immediately.
+const UPLOAD_URL_BATCH_SIZE = UPLOAD_CONCURRENCY;
+const PART_RETRY_DELAYS_MS = [2_000, 5_000, 15_000, 30_000];
+const RATE_LIMIT_RETRY_MS = 15_000;
+const RATE_LIMIT_RETRIES = 5;
 const FOLDER_MARKER_FILE_NAME = '.keep';
 
 class FileServerApiError extends Error {
@@ -21,12 +24,20 @@ class FileServerApiError extends Error {
   }
 }
 
-const apiRequest = async (path, { method = 'GET', body } = {}) => {
-  const response = await fetchWithAuth(`${apiBase}${path}`, {
+const wait = (milliseconds) => new Promise((resolve) => { setTimeout(resolve, milliseconds); });
+
+const createApiRequest = (apiPath) => async (path, { method = 'GET', body } = {}) => {
+  const send = () => fetchWithAuth(`${serverUrl}${apiPath}${path}`, {
     method,
     headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
+  let response = await send();
+  // Large folder uploads can exceed the per-minute request limit.
+  for (let retry = 0; response.status === 429 && retry < RATE_LIMIT_RETRIES; retry += 1) {
+    await wait(RATE_LIMIT_RETRY_MS);
+    response = await send();
+  }
   const text = await response.text();
   let data = null;
   try {
@@ -122,6 +133,10 @@ const collectDroppedFiles = async (entries) => {
   return files;
 };
 
+// Same size, and not modified here since it was uploaded.
+const isAlreadyUploaded = (file, existingFile) => existingFile?.size === file.size
+  && new Date(existingFile.lastModified).getTime() >= file.lastModified;
+
 const getFolderArchiveStatus = (share) => share?.archive?.status || 'queued';
 const folderSnapshotNeedsNewLink = (share) => ['FILE_NOT_FOUND', 'FILE_CONFLICT', 'FOLDER_SHARE_SNAPSHOT_INVALID']
   .includes(share?.archive?.errorCode);
@@ -158,6 +173,17 @@ const folderArchiveStatusDetail = (share) => {
 };
 
 const isFolderArchivePending = (share) => ['queued', 'preparing'].includes(getFolderArchiveStatus(share));
+
+const withRetries = async (task, shouldRetry) => {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await task();
+    } catch (error) {
+      if (attempt >= PART_RETRY_DELAYS_MS.length || !shouldRetry(error)) throw error;
+      await wait(PART_RETRY_DELAYS_MS[attempt]);
+    }
+  }
+};
 
 const runWithConcurrency = async (items, limit, task) => {
   let nextIndex = 0;
@@ -373,7 +399,16 @@ function FolderShareDialog({ state, onCreate, onRevoke, onRetry, onCopy, onClose
   );
 }
 
-function FileServer() {
+function FileServer({
+  apiPath = '/api/files',
+  eyebrow = 'Project workspace',
+  title = 'File Sharing Server',
+  description = 'Upload files and folders and share them with anyone.',
+  rootLabel = 'Files',
+  allowSharing = true,
+  headerActions = null,
+}) {
+  const apiRequest = useMemo(() => createApiRequest(apiPath), [apiPath]);
   const [folder, setFolder] = useState('');
   const [listing, setListing] = useState({ files: [], folders: [], nextContinuationToken: null });
   const [loading, setLoading] = useState(true);
@@ -434,7 +469,7 @@ function FileServer() {
       setLoading(false);
       setLoadingMore(false);
     }
-  }, [folder]);
+  }, [apiRequest, folder]);
 
   const loadStats = useCallback(async () => {
     try {
@@ -443,7 +478,7 @@ function FileServer() {
     } catch (requestError) {
       setError(requestError.message);
     }
-  }, []);
+  }, [apiRequest]);
 
   useEffect(() => {
     void loadFolder({ targetFolder: folder });
@@ -476,6 +511,7 @@ function FileServer() {
     conflictStrategy = 'cancel',
     refreshAfterUpload = true,
     showSuccessNotice = true,
+    skipAlreadyUploaded = false,
   } = {}) => {
     let operationId = null;
     const withStatusPrefix = (status) => `${statusPrefix}${status}`;
@@ -513,14 +549,23 @@ function FileServer() {
           (_, index) => batchStart + index,
         );
         setUploadState((previous) => ({ ...previous, status: withStatusPrefix(`Uploading part ${batchStart} of ${partCount}…`) }));
-        const signedParts = await apiRequest(`/uploads/${operationId}/parts`, { method: 'POST', body: { partNumbers } });
+        const requestPartLinks = (numbers) => withRetries(
+          () => apiRequest(`/uploads/${operationId}/parts`, { method: 'POST', body: { partNumbers: numbers } }),
+          (requestError) => !(requestError instanceof FileServerApiError) || requestError.status >= 500,
+        );
+        const signedParts = await requestPartLinks(partNumbers);
         await runWithConcurrency(signedParts.parts, UPLOAD_CONCURRENCY, async ({ partNumber, url }) => {
           const startByte = (partNumber - 1) * upload.partSize;
           const part = file.slice(startByte, Math.min(startByte + upload.partSize, file.size));
-          const response = await fetch(url, { method: 'PUT', body: part });
-          if (!response.ok) {
-            throw new Error(`S3 rejected upload part ${partNumber}.`);
-          }
+          let partUrl = url;
+          const response = await withRetries(async () => {
+            partUrl = partUrl || (await requestPartLinks([partNumber])).parts[0].url;
+            const currentUrl = partUrl;
+            partUrl = null; // A retry needs a fresh link; this one may have expired.
+            const result = await fetch(currentUrl, { method: 'PUT', body: part });
+            if (!result.ok) throw new Error(`S3 rejected upload part ${partNumber}.`);
+            return result;
+          }, (partError) => !(partError instanceof FileServerApiError));
           const eTag = response.headers.get('etag');
           if (!eTag) {
             throw new Error(`S3 did not return an ETag for upload part ${partNumber}.`);
@@ -541,6 +586,7 @@ function FileServer() {
       return { status: 'completed' };
     } catch (requestError) {
       if (requestError instanceof FileServerApiError && requestError.status === 409 && requestError.data?.code === 'FILE_NAME_CONFLICT') {
+        if (skipAlreadyUploaded && isAlreadyUploaded(file, requestError.data.existingFile)) return { status: 'skipped' };
         setUploadState({ fileName: displayName, totalBytes: file.size, uploadedBytes: 0, status: 'Waiting for your conflict choice' });
         setConflict({
           kind: 'upload',
@@ -567,16 +613,21 @@ function FileServer() {
 
   const finishUploadQueue = async (queue, { failureMessage, cancelled = false } = {}) => {
     if (uploadQueueRef.current === queue) uploadQueueRef.current = null;
+    const skipped = queue.skippedCount
+      ? ` Skipped ${queue.skippedCount} file${queue.skippedCount === 1 ? '' : 's'} already uploaded.`
+      : '';
     try {
       if (queue.completedCount) await refresh();
       if (failureMessage) {
         // Refreshing successful earlier files clears request errors, so restore
         // the actionable failure once the list has been updated.
-        setError(failureMessage);
+        setError(queue.items.length > 1
+          ? `${failureMessage} Upload the same files again to continue; finished files are skipped.`
+          : failureMessage);
       } else if (cancelled) {
         setNotice(`Stopped after uploading ${queue.completedCount} file${queue.completedCount === 1 ? '' : 's'}.`);
       } else {
-        setNotice(`Uploaded ${queue.completedCount} file${queue.completedCount === 1 ? '' : 's'}${queue.preservesFolderStructure ? ' with its folder structure preserved' : ''}.`);
+        setNotice(`Uploaded ${queue.completedCount} file${queue.completedCount === 1 ? '' : 's'}${queue.preservesFolderStructure ? ' with its folder structure preserved' : ''}.${skipped}`);
       }
     } finally {
       uploadInProgressRef.current = false;
@@ -598,10 +649,12 @@ function FileServer() {
           statusPrefix: queue.items.length > 1 ? `File ${queue.nextIndex + 1} of ${queue.items.length} — ` : '',
           refreshAfterUpload: false,
           showSuccessNotice: false,
+          skipAlreadyUploaded: queue.items.length > 1,
         });
-        if (result.status === 'completed') {
+        if (result.status === 'completed' || result.status === 'skipped') {
           queue.nextIndex += 1;
-          queue.completedCount += 1;
+          if (result.status === 'completed') queue.completedCount += 1;
+          else queue.skippedCount += 1;
           continue;
         }
         if (result.status === 'conflict') return;
@@ -627,6 +680,7 @@ function FileServer() {
       items: selectedItems,
       nextIndex: 0,
       completedCount: 0,
+      skippedCount: 0,
       preservesFolderStructure,
     };
     void continueUploadQueue();
@@ -867,7 +921,7 @@ function FileServer() {
         return { ...previous, loading: false, busy: false };
       });
     }
-  }, []);
+  }, [apiRequest]);
 
   const openFolderShares = (item) => {
     const shareFolder = { name: item.name, path: folderPath(folder, item.name) };
@@ -1033,14 +1087,14 @@ function FileServer() {
     })),
   ], sort), [folder, listing.files, listing.folders, sort]);
   const breadcrumbs = useMemo(() => [
-    { id: 'files-root', label: 'Files', path: '', current: !folder },
+    { id: 'files-root', label: rootLabel, path: '', current: !folder },
     ...(folder ? folder.split('/').map((name, index, segments) => ({
       id: segments.slice(0, index + 1).join('/'),
       label: name,
       path: segments.slice(0, index + 1).join('/'),
       current: index === segments.length - 1,
     })) : []),
-  ], [folder]);
+  ], [folder, rootLabel]);
   const handleSortChange = useCallback((key) => {
     setSort((currentSort) => ({
       key,
@@ -1053,11 +1107,14 @@ function FileServer() {
     <main className="file-server-page">
       <header className="file-server-header">
         <div>
-          <p className="file-server-eyebrow">Project workspace</p>
-          <h1>File Sharing Server</h1>
-          <p>Upload files and folders and share them with anyone.</p>
+          <p className="file-server-eyebrow">{eyebrow}</p>
+          <h1>{title}</h1>
+          <p>{description}</p>
         </div>
-        <button className="file-server-button" onClick={() => void refresh()} disabled={loading}>Refresh</button>
+        <div className="file-server-header-actions">
+          {headerActions}
+          <button className="file-server-button" onClick={() => void refresh()} disabled={loading}>Refresh</button>
+        </div>
       </header>
 
 
@@ -1134,7 +1191,7 @@ function FileServer() {
           if (entry.kind === 'folder') {
             return (
               <>
-                <button className="file-server-button compact" type="button" onClick={() => openFolderShares(entry.raw)}>Share</button>
+                {allowSharing && <button className="file-server-button compact" type="button" onClick={() => openFolderShares(entry.raw)}>Share</button>}
                 <button className="file-server-button danger compact" type="button" onClick={() => setDeleteFolder({ name: entry.name, path: entry.path })}>Delete</button>
               </>
             );
@@ -1144,7 +1201,7 @@ function FileServer() {
           return (
             <>
               <button className="file-server-button compact" type="button" onClick={() => void downloadFile(file)}>Download</button>
-              <button className="file-server-button compact" type="button" onClick={() => openShares(file)}>Share</button>
+              {allowSharing && <button className="file-server-button compact" type="button" onClick={() => openShares(file)}>Share</button>}
               <button className="file-server-button compact" type="button" onClick={() => openMoveDialog(file)}>Move</button>
               <button className="file-server-button danger compact" type="button" onClick={() => setDeleteFile(file)}>Delete</button>
             </>

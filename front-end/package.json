@@ -4,7 +4,10 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
+    "pdfjs-assets": "node scripts/copyPdfjsAssets.js",
+    "predev": "npm run pdfjs-assets",
     "dev": "vite",
+    "prebuild": "npm run pdfjs-assets",
     "build": "vite build",
     "lint": "eslint .",
     "preview": "vite preview"
@@ -12,6 +15,7 @@
   "dependencies": {
     "axios": "^1.7.9",
     "firebase": "^11.2.0",
+    "pdfjs-dist": "5.7.284",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-google-button": "^0.8.0",

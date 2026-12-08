@@ -14,6 +14,7 @@ function Navbar() {
   const navigationItems = [
     { to: '/', label: 'Home' },
     { to: '/projects', label: 'Projects' },
+    ...(['moderator', 'admin'].includes(role) ? [{ to: '/education', label: 'Education' }] : []),
     { to: '/team', label: 'Team' },
     { to: '/licenses', label: 'Licenses' },
     ...(role === 'admin' ? [{ to: '/billing', label: 'Billing' }] : []),
