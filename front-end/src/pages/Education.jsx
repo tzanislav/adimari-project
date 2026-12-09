@@ -160,7 +160,7 @@ function Education() {
           </section>
         </>
       )}
-      <p className="education-note">Admins can see what you watch, read and download here.</p>
+      <p className="education-note">All activity is logged.</p>
     </main>
   );
 }

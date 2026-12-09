@@ -94,7 +94,23 @@ set -euo pipefail
 DEPLOY_DIR={0}
 BRANCH={1}
 PUBLIC_HOST={2}
+SERVICE=adimari-backend.service
 
+# Bash reads this whole group before running it, so no command below can
+# consume the rest of the script from standard input.
+{{
+
+# --- Preflight: the backend runs as a systemd service, restarted with sudo.
+if ! systemctl cat "$SERVICE" >/dev/null 2>&1; then
+    echo "The systemd service $SERVICE was not found. Install it before deploying." >&2
+    exit 1
+fi
+if ! sudo -n true 2>/dev/null; then
+    echo "$(id -un) needs passwordless sudo to restart $SERVICE." >&2
+    exit 1
+fi
+
+# --- Update the checkout and build.
 cd "$DEPLOY_DIR"
 git fetch --prune origin
 git show-ref --verify --quiet "refs/remotes/origin/$BRANCH"
@@ -105,40 +121,21 @@ npm ci --omit=dev --prefix Backend
 npm ci --prefix front-end
 npm run build --prefix front-end
 
-# Remove an existing PM2-managed copy first, then only legacy manual Node
-# processes launched from this app's Backend directory. Other Node apps stay up.
-if pm2 describe adimari-backend >/dev/null 2>&1; then
-    pm2 delete adimari-backend
-fi
+# --- Restart the backend.
+sudo -n systemctl restart "$SERVICE"
 
-for process_file in /proc/[0-9]*/cmdline; do
-    pid="${{process_file#/proc/}}"
-    pid="${{pid%/cmdline}}"
-    process_directory="$(readlink -f "/proc/$pid/cwd" 2>/dev/null || true)"
-    if [ "$process_directory" != "$DEPLOY_DIR/Backend" ]; then
-        continue
-    fi
-    mapfile -d '' -t process_args < "$process_file" || continue
-    if [ "${{#process_args[@]}}" -lt 2 ]; then
-        continue
-    fi
-    case "${{process_args[0]##*/}}" in
-        node|nodejs) ;;
-        *) continue ;;
-    esac
-    case "${{process_args[1]}}" in
-        server.js|./server.js|"$DEPLOY_DIR/Backend/server.js") kill "$pid" ;;
-    esac
-done
-
-pm2 start server.js --name adimari-backend --cwd "$DEPLOY_DIR/Backend" --time
-pm2 save
-
+# --- Health check.
 port="$(sed -n 's/^PORT=//p' Backend/.env | tail -n 1)"
 port="${{port:-5001}}"
 
-for attempt in {{1..15}}; do
-    if curl --fail --silent --show-error "http://127.0.0.1:$port/api/test" >/dev/null &&
+for attempt in {{1..20}}; do
+    # The port must belong to the restarted service, not to a leftover copy
+    # (for example one started by hand or by PM2) that still answers requests.
+    main_pid="$(systemctl show "$SERVICE" -p MainPID --value)"
+    listeners="$(sudo -n ss -Hltnp "sport = :$port" 2>/dev/null || true)"
+    if systemctl is-active --quiet "$SERVICE" &&
+        [[ "$listeners" == *"pid=$main_pid,"* ]] &&
+        curl --fail --silent --show-error "http://127.0.0.1:$port/api/test" >/dev/null &&
         project_content_type="$(curl --fail --silent --show-error --output /dev/null \
             --write-out '%{{content_type}}' "http://127.0.0.1:$port/api/project-directory")" &&
         [[ "$project_content_type" == application/json* ]]; then
@@ -162,15 +159,20 @@ for attempt in {{1..15}}; do
             exit 1
         fi
 
-        echo "Deployment complete: adimari-backend is responding on port $port and the File Sync proxy is active."
+        echo "Deployment complete: $SERVICE (PID $main_pid) is responding on port $port and the File Sync proxy is active."
         exit 0
     fi
     sleep 1
 done
 
-echo 'The backend did not become healthy. Recent PM2 logs:' >&2
-pm2 logs adimari-backend --lines 50 --nostream >&2 || true
+echo "The backend did not become healthy." >&2
+systemctl status "$SERVICE" --no-pager --lines=0 >&2 || true
+echo "Listening on port $port:" >&2
+sudo -n ss -Hltnp "sport = :$port" >&2 || true
+echo 'Recent service logs:' >&2
+sudo -n journalctl -u "$SERVICE" -n 50 --no-pager -o cat >&2 || true
 exit 1
+}} </dev/null
 '@ -f $quotedRemoteDirectory, $quotedBranch, $quotedPublicHost
 
 # Send an explicit BOM-free, LF-only UTF-8 payload. Piping a here-string

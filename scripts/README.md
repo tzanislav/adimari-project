@@ -10,7 +10,15 @@ The script stages and commits all non-ignored local changes, pushes `main`, then
 
 It preserves ignored files such as `Backend/.env`; do not add `-x` to the remote `git clean` command.
 
-The backend is managed as PM2 process `adimari-backend`. On its first run, the script removes only legacy `node server.js` processes running from this app's `Backend` directory, then starts one replacement and verifies `GET /api/test` on the configured port.
+The backend runs as the systemd service `adimari-backend.service` (`/etc/systemd/system/adimari-backend.service`), which starts it at boot and restarts it if it crashes. The script restarts that service with `sudo`, so the `ubuntu` user needs passwordless sudo. It stops before changing anything if the service is missing.
+
+After the restart it checks that the service is active, that the process listening on the configured port is the service's own process, and that `GET /api/test` and `GET /api/project-directory` answer. The port check catches a leftover copy, for example one started by hand or by PM2, that would otherwise keep the old version running. If a check fails, the script prints the service status, what is listening on the port, and the last 50 log lines. To read the logs yourself:
+
+```bash
+sudo journalctl -u adimari-backend.service -n 100 --no-pager
+```
+
+PM2 is no longer used for this app.
 
 It also verifies that the public `/file-sync-api/api/storage-nodes` route reaches
 the protected File Sync API. An unauthenticated request must return HTTP 401;
@@ -28,7 +36,7 @@ Provide a commit message when useful:
 .\scripts\deploy.ps1 -CommitMessage 'Describe the release'
 ```
 
-The defaults use the existing EC2 host, `/home/ubuntu/adimari-project`, and the key at `D:\Libraries\Work\Dev\Web Development\adimari-key-pair.pem`. Override them with the corresponding parameters if those locations change.
+The defaults use the existing EC2 host, `/home/ubuntu/adimari-project`, and the key at `C:\Users\tzani\OneDrive\Software Dev\WebArch\adimari-key-pair.pem`. Override them with the corresponding parameters if those locations change.
 
 ## Updating the NAS Connector
 
